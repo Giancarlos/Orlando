@@ -4,8 +4,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use orlando_core::{Grain, GrainActivator, GrainContext, GrainHandler, Message};
-use orlando_cluster::{ClusterSilo, FailureDetectorConfig, NetworkMessage};
+use orlando_core::{Grain, GrainActivator, GrainContext, GrainHandler, GrainId, Message};
+use orlando_cluster::{ClusterSilo, FailureDetectorConfig, HashRing, NetworkMessage};
 
 // ── Test grain ──────────────────────────────────────────────────
 
@@ -71,6 +71,46 @@ impl GrainHandler<GetCount> for Counter {
     }
 }
 
+// Wait on an observable server state instead of a fixed startup sleep.
+async fn wait_for_silo(
+    endpoint: &str,
+) -> orlando_cluster::proto::membership_client::MembershipClient<tonic::transport::Channel> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(client) =
+                orlando_cluster::proto::membership_client::MembershipClient::connect(format!(
+                    "http://{endpoint}"
+                ))
+                .await
+            {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("silo did not become ready")
+}
+
+fn grain_on(silo_a: &ClusterSilo, silo_b: &ClusterSilo, owner: &str) -> GrainId {
+    // The silos use the default 150 virtual nodes. Select a key whose owner
+    // is known before issuing any calls; counting successful calls alone could
+    // pass if every invocation were incorrectly dispatched locally.
+    let mut ring = HashRing::new(150);
+    ring.add(silo_a.local_addr().clone());
+    ring.add(silo_b.local_addr().clone());
+    (0..1000)
+        .map(|i| GrainId {
+            type_name: Counter::grain_type_name(),
+            key: format!("counter-{i}"),
+        })
+        .find(|id| {
+            ring.get(&id.to_string())
+                .is_some_and(|s| s.silo_id == owner)
+        })
+        .expect("expected a key assigned to the requested silo")
+}
+
 // ── Tests ───────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -96,17 +136,6 @@ async fn local_dispatch_through_cluster_silo() {
 
 #[tokio::test]
 async fn cross_silo_grain_call() {
-    // Silo A: owns the grain, serves gRPC
-    let silo_a = Arc::new(
-        ClusterSilo::builder()
-            .host("127.0.0.1")
-            .port(0) // will bind to a random port
-            .silo_id("silo-a")
-            .register::<Counter, Increment>()
-            .register::<Counter, GetCount>()
-            .build(),
-    );
-
     // We need to know the actual port, so bind a listener first
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let actual_port = listener.local_addr().unwrap().port();
@@ -131,8 +160,7 @@ async fn cross_silo_grain_call() {
         silo_a_clone.serve().await.unwrap();
     });
 
-    // Give the server a moment to start
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_silo(&silo_a.local_addr().endpoint()).await;
 
     // Silo B: joins the cluster, will route some grains to silo_a
     let silo_b = Arc::new(
@@ -150,25 +178,28 @@ async fn cross_silo_grain_call() {
         .await
         .unwrap();
 
-    // Try many grain keys — some will hash to silo-a (remote), some to silo-b (local).
-    // We specifically test that at least one remote call succeeds.
-    let mut remote_successes = 0;
-    for i in 0..20 {
-        let key = format!("counter-{}", i);
-        let grain = silo_b.get_ref::<Counter>(&key);
-        let result = grain.ask(Increment { amount: 1 }).await;
-        if result.is_ok() {
-            remote_successes += 1;
-        }
-    }
+    let remote = grain_on(&silo_a, &silo_b, "silo-a");
+    let local = grain_on(&silo_a, &silo_b, "silo-b");
 
-    // With consistent hashing and 2 silos, roughly half should go to each.
-    // We just check that at least some worked (covers both local and remote paths).
-    assert!(
-        remote_successes >= 10,
-        "expected at least 10 successful calls, got {}",
-        remote_successes
+    let remote_grain = silo_b.get_ref::<Counter>(&remote.key);
+    assert_eq!(remote_grain.ask(Increment { amount: 5 }).await.unwrap(), 5);
+    assert_eq!(remote_grain.ask(Increment { amount: 3 }).await.unwrap(), 8);
+    // Both routes must observe the same state on A, not a duplicate on B.
+    assert_eq!(
+        silo_a
+            .get_ref::<Counter>(&remote.key)
+            .ask(GetCount)
+            .await
+            .unwrap(),
+        8
     );
+    assert!(silo_a.directory().grain_ids().contains(&remote));
+    assert!(!silo_b.directory().grain_ids().contains(&remote));
+
+    let local_grain = silo_b.get_ref::<Counter>(&local.key);
+    assert_eq!(local_grain.ask(Increment { amount: 2 }).await.unwrap(), 2);
+    assert!(silo_b.directory().grain_ids().contains(&local));
+    assert!(!silo_a.directory().grain_ids().contains(&local));
 
     server_handle.abort();
 }
@@ -259,7 +290,7 @@ async fn failure_detector_removes_dead_silo() {
         silo_a_clone.serve().await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut membership_a = wait_for_silo(&silo_a.local_addr().endpoint()).await;
 
     // Start silo B and join silo A
     let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -288,7 +319,7 @@ async fn failure_detector_removes_dead_silo() {
         silo_b_clone.serve().await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_silo(&silo_b.local_addr().endpoint()).await;
 
     // Both join each other
     silo_a
@@ -300,22 +331,49 @@ async fn failure_detector_removes_dead_silo() {
         .await
         .unwrap();
 
-    // Gracefully shut down silo B (gRPC server + SWIM detector)
-    silo_b.shutdown();
-    let _ = server_b.await;
+    // Demonstrate that A routes this specific grain to B before removal.
+    let formerly_remote = grain_on(&silo_a, &silo_b, "silo-b");
+    assert_eq!(
+        silo_a
+            .get_ref::<Counter>(&formerly_remote.key)
+            .ask(Increment { amount: 5 })
+            .await
+            .unwrap(),
+        5
+    );
+    assert!(silo_b.directory().grain_ids().contains(&formerly_remote));
+    assert!(!silo_a.directory().grain_ids().contains(&formerly_remote));
 
-    // Wait for SWIM failure detection:
-    // protocol_period(50ms) + ping_timeout(30ms) + indirect pings + suspect_timeout(100ms) + margin
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // Shut down B without a membership-leave notification: A must detect it.
+    silo_b.shutdown_and_drain().await;
+    tokio::time::timeout(Duration::from_secs(10), server_b)
+        .await
+        .expect("silo-b did not stop")
+        .unwrap();
 
-    // Silo A should have removed silo B from its ring
-    // All grains should now route to silo A (the only survivor)
-    for i in 0..10 {
-        let key = format!("counter-{}", i);
-        let grain = silo_a.get_ref::<Counter>(&key);
-        let result = grain.ask(Increment { amount: 1 }).await;
-        assert!(result.is_ok(), "grain {} should route locally after silo-b death", key);
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let members = membership_a
+                .get_members(orlando_cluster::proto::GetMembersRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .members;
+            if members.len() == 1 && members[0].silo_id == "silo-a" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("failure detector did not remove silo-b");
+
+    // A fresh reference to the same key now activates on A. Counter is
+    // deliberately in-memory, so this tests routing and activation, not durability.
+    let reactivated = silo_a.get_ref::<Counter>(&formerly_remote.key);
+    assert_eq!(reactivated.ask(Increment { amount: 1 }).await.unwrap(), 1);
+    assert!(silo_a.directory().grain_ids().contains(&formerly_remote));
+    assert!(!silo_b.directory().grain_ids().contains(&formerly_remote));
 
     server_a.abort();
 }
